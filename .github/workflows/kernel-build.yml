@@ -13,9 +13,29 @@ on:
         required: false
         default: ''
         type: string
+  workflow_call:
+    inputs:
+      target_sha:
+        description: '要构建的完整 commit sha，留空使用触发 sha'
+        required: false
+        default: ''
+        type: string
+      version_name:
+        description: '内核版本覆盖，留空使用仓库版本'
+        required: false
+        default: ''
+        type: string
+      jobs:
+        description: 并行任务数，留空则自动计算
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: read
+
+env:
+  TARGET_SHA: ${{ inputs.target_sha || github.sha }}
 
 concurrency:
   group: sheng-kernel-${{ github.ref }}
@@ -43,6 +63,7 @@ jobs:
       - name: Checkout kernel
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.target_sha || github.sha }}
           fetch-depth: 1
           persist-credentials: false
 
@@ -317,8 +338,8 @@ jobs:
           cd "$RUNNER_TEMP/release"
           sha256sum --check SHA256SUMS
           sha256sum --check bkk-control-SHA256SUMS
-          grep -qx "KERNEL_COMMIT=$GITHUB_SHA" build-info.txt
-          grep -qx "KERNEL_COMMIT=$GITHUB_SHA" bkk-control-build-info.txt
+          grep -qx "KERNEL_COMMIT=$TARGET_SHA" build-info.txt
+          grep -qx "KERNEL_COMMIT=$TARGET_SHA" bkk-control-build-info.txt
           grep -qx "KERNEL_RELEASE=$(cat kernel.release)" bkk-control-build-info.txt
           shopt -s nullglob
           packages=(bkk-*-AK3-??????.zip)
@@ -327,9 +348,9 @@ jobs:
           tag="$title-build$GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT"
           {
             printf 'Kernel: `%s`\n\n' "$(cat kernel.release)"
-            printf 'Commit: `%s`\n\n' "$GITHUB_SHA"
+            printf 'Commit: `%s`\n\n' "$TARGET_SHA"
             printf '[Build](%s/%s/actions/runs/%s)\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
           } > "$RUNNER_TEMP/release-notes.txt"
           gh release create "$tag" ./* --repo "$GITHUB_REPOSITORY" \
-            --target "$GITHUB_SHA" --title "$title" \
+            --target "$TARGET_SHA" --title "$title" \
             --notes-file "$RUNNER_TEMP/release-notes.txt" --latest

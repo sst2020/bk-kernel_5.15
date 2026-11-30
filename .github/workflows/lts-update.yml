@@ -1,0 +1,106 @@
+name: monthly LTS update
+
+on:
+  schedule:
+    - cron: '0 2 1 * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: lts-update-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  ACK_BRANCH: android13-5.15
+
+jobs:
+  update:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: write
+    outputs:
+      updated: ${{ steps.merge.outputs.updated }}
+      merged_sha: ${{ steps.merge.outputs.merged_sha }}
+    steps:
+      - name: Checkout own branch with full history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Detect latest ACK LTS version
+        id: detect
+        run: |
+          set -euo pipefail
+          encoded=$(curl -fsSL --retry 3 --max-time 60 \
+            "https://android.googlesource.com/kernel/common/+/refs/heads/$ACK_BRANCH/Makefile?format=TEXT")
+          upstream_makefile=$(printf '%s' "$encoded" | base64 -d)
+          read -r up_v up_p up_sl <<<"$(printf '%s\n' "$upstream_makefile" | awk '
+            $1 == "VERSION" { v = $3 }
+            $1 == "PATCHLEVEL" { p = $3 }
+            $1 == "SUBLEVEL" { s = $3 }
+            END { print v, p, s }')"
+          read -r lo_v lo_p lo_sl <<<"$(awk '
+            $1 == "VERSION" { v = $3 }
+            $1 == "PATCHLEVEL" { p = $3 }
+            $1 == "SUBLEVEL" { s = $3 }
+            END { print v, p, s }' Makefile)"
+          [[ "$up_v" == 5 && "$up_p" == 15 && "$up_sl" =~ ^[0-9]+$ ]] || {
+            printf '[ERROR] 上游版本解析失败: %s.%s.%s\n' "$up_v" "$up_p" "$up_sl" >&2; exit 1; }
+          [[ "$lo_v" == "$up_v" && "$lo_p" == "$up_p" ]] || {
+            printf '[ERROR] 本地内核 %s.%s 与上游 %s.%s 主线不一致，拒绝合并\n' \
+              "$lo_v" "$lo_p" "$up_v" "$up_p" >&2; exit 1; }
+          printf '本地版本: %s.%s.%s\n上游版本: %s.%s.%s\n' \
+            "$lo_v" "$lo_p" "$lo_sl" "$up_v" "$up_p" "$up_sl"
+          {
+            printf 'up_sl=%s\n' "$up_sl"
+            printf 'lo_sl=%s\n' "$lo_sl"
+            printf 'up_version=%s.%s.%s\n' "$up_v" "$up_p" "$up_sl"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Merge ACK upstream and push
+        id: merge
+        env:
+          UP_SL: ${{ steps.detect.outputs.up_sl }}
+          LO_SL: ${{ steps.detect.outputs.lo_sl }}
+          UP_VERSION: ${{ steps.detect.outputs.up_version }}
+        run: |
+          set -euo pipefail
+          if (( UP_SL <= LO_SL )); then
+            printf '[INFO] 本地 5.15.%s 已不落后于上游 5.15.%s，跳过\n' "$LO_SL" "$UP_SL"
+            printf 'updated=false\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git remote add ack https://android.googlesource.com/kernel/common.git
+          git fetch --no-tags ack "refs/heads/$ACK_BRANCH"
+          if ! git merge -m "Merge $ACK_BRANCH ($UP_VERSION) monthly LTS update" FETCH_HEAD; then
+            git merge --abort 2>/dev/null || true
+            printf '[ERROR] 合并上游 %s 发生冲突，需要人工处理\n' "$ACK_BRANCH" >&2
+            exit 1
+          fi
+          merged_sl=$(awk '$1 == "SUBLEVEL" { print $3 }' Makefile)
+          [[ "$merged_sl" == "$UP_SL" ]] || {
+            printf '[ERROR] 合并后 SUBLEVEL=%s 与上游 %s 不符，拒绝推送\n' "$merged_sl" "$UP_SL" >&2
+            exit 1
+          }
+          [[ -z $(git status --porcelain) ]] || {
+            printf '[ERROR] 合并后工作区不干净，拒绝推送\n' >&2; exit 1; }
+          merged_sha=$(git rev-parse HEAD)
+          git push origin "HEAD:$GITHUB_REF"
+          printf '[OK] 已合并并推送 %s (%s)\n' "$UP_VERSION" "$merged_sha"
+          {
+            printf 'updated=true\n'
+            printf 'merged_sha=%s\n' "$merged_sha"
+          } >> "$GITHUB_OUTPUT"
+
+  build-release:
+    needs: update
+    if: needs.update.outputs.updated == 'true'
+    permissions:
+      contents: write
+    uses: ./.github/workflows/kernel-build.yml
+    with:
+      target_sha: ${{ needs.update.outputs.merged_sha }}
