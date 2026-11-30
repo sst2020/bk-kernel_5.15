@@ -21,8 +21,8 @@ jobs:
     permissions:
       contents: write
     outputs:
-      updated: ${{ steps.merge.outputs.updated }}
-      merged_sha: ${{ steps.merge.outputs.merged_sha }}
+      updated: ${{ steps.push.outputs.updated }}
+      merged_sha: ${{ steps.push.outputs.merged_sha }}
     steps:
       - name: Checkout own branch with full history
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -59,7 +59,7 @@ jobs:
             printf 'up_version=%s.%s.%s\n' "$up_v" "$up_p" "$up_sl"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Merge ACK upstream and push
+      - name: Merge ACK upstream
         id: merge
         env:
           UP_SL: ${{ steps.detect.outputs.up_sl }}
@@ -68,8 +68,8 @@ jobs:
         run: |
           set -euo pipefail
           if (( UP_SL <= LO_SL )); then
-            printf '[INFO] 本地 5.15.%s 已不落后于上游 5.15.%s，跳过\n' "$LO_SL" "$UP_SL"
-            printf 'updated=false\n' >> "$GITHUB_OUTPUT"
+            printf '[INFO] 本地 5.15.%s 已不落后于上游 5.15.%s，跳过 ACK 合并\n' "$LO_SL" "$UP_SL"
+            printf 'lts_updated=false\n' >> "$GITHUB_OUTPUT"
             exit 0
           fi
           git config user.name 'github-actions[bot]'
@@ -86,11 +86,76 @@ jobs:
             printf '[ERROR] 合并后 SUBLEVEL=%s 与上游 %s 不符，拒绝推送\n' "$merged_sl" "$UP_SL" >&2
             exit 1
           }
+          printf '[OK] 已合并 %s\n' "$UP_VERSION"
+          printf 'lts_updated=true\n' >> "$GITHUB_OUTPUT"
+
+      - name: Sync BakaSU and re-patch GKI integration
+        id: ksu
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git submodule update --init KernelSU
+          git -C KernelSU fetch --no-tags origin main
+          latest=$(git -C KernelSU rev-parse FETCH_HEAD)
+          pinned=$(git ls-files -s KernelSU | awk '{print $2}')
+          printf 'BakaSU pin: %s\n上游 main: %s\n' "$pinned" "$latest"
+          pin_updated=0
+          if [[ "$latest" != "$pinned" ]]; then
+            git -C KernelSU checkout --detach "$latest"
+            pin_updated=1
+          fi
+          # 重新修补 GKI 集成（幂等）：symlink、drivers/Makefile、drivers/Kconfig、CONFIG_KSU
+          [[ "$(readlink drivers/kernelsu 2>/dev/null || true)" == "../KernelSU/kernel" ]] || {
+            ln -sfn ../KernelSU/kernel drivers/kernelsu
+            printf '[INFO] 重建 drivers/kernelsu 符号链接\n'
+          }
+          grep -q 'CONFIG_KSU.*kernelsu/' drivers/Makefile || {
+            printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
+            printf '[INFO] 修补 drivers/Makefile\n'
+          }
+          grep -q 'source "drivers/kernelsu/Kconfig"' drivers/Kconfig || {
+            tac drivers/Kconfig \
+              | awk '{ print } /^endmenu/ && !done { print "source \"drivers/kernelsu/Kconfig\""; done=1 }' \
+              | tac > drivers/Kconfig.tmp
+            mv drivers/Kconfig.tmp drivers/Kconfig
+            printf '[INFO] 修补 drivers/Kconfig\n'
+          }
+          grep -q '^CONFIG_KSU=y' arch/arm64/configs/gki_defconfig || {
+            printf 'CONFIG_KSU=y\n' >> arch/arm64/configs/gki_defconfig
+            printf '[INFO] 修补 gki_defconfig\n'
+          }
+          git add KernelSU drivers/kernelsu drivers/Makefile drivers/Kconfig arch/arm64/configs/gki_defconfig
+          if [[ -z $(git diff --cached --name-only) ]]; then
+            printf '[INFO] BakaSU 已是最新且 GKI 集成完好，跳过\n'
+            printf 'ksu_updated=false\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if (( pin_updated )); then
+            git commit -m "BakaSU: Update the kernel driver to ${latest:0:8}"
+          else
+            git commit -m "BakaSU: Repair the GKI integration"
+          fi
+          printf '[OK] BakaSU 已同步并重新修补 GKI 集成\n'
+          printf 'ksu_updated=true\n' >> "$GITHUB_OUTPUT"
+
+      - name: Push updates
+        id: push
+        env:
+          LTS_UPDATED: ${{ steps.merge.outputs.lts_updated }}
+          KSU_UPDATED: ${{ steps.ksu.outputs.ksu_updated }}
+        run: |
+          set -euo pipefail
+          if [[ "$LTS_UPDATED" != true && "$KSU_UPDATED" != true ]]; then
+            printf '[INFO] 内核 LTS 与 BakaSU 均无更新，跳过构建\n'
+            printf 'updated=false\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           [[ -z $(git status --porcelain) ]] || {
-            printf '[ERROR] 合并后工作区不干净，拒绝推送\n' >&2; exit 1; }
+            printf '[ERROR] 工作区不干净，拒绝推送\n' >&2; exit 1; }
           merged_sha=$(git rev-parse HEAD)
           git push origin "HEAD:$GITHUB_REF"
-          printf '[OK] 已合并并推送 %s (%s)\n' "$UP_VERSION" "$merged_sha"
+          printf '[OK] 已推送更新 %s (lts=%s ksu=%s)\n' "$merged_sha" "$LTS_UPDATED" "$KSU_UPDATED"
           {
             printf 'updated=true\n'
             printf 'merged_sha=%s\n' "$merged_sha"
